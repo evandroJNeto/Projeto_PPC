@@ -1,216 +1,271 @@
 /*
+ * Etapa 3 - Relógios Vetoriais + Produtor/Consumidor (MPI + pthreads)
+ *
+ * Integra a Etapa 1 (relógios vetoriais) com a Etapa 2 (produtor/consumidor).
+ * Cada processo MPI possui 3 threads ligadas por 2 filas:
+ *
+ *   MPI -> [Thread Receptora] -> fila_recepcao -> [Thread Central] -> fila_envio -> [Thread Emissora] -> MPI
+ *
+ *  - Thread Receptora: recebe qualquer relógio enviado ao processo (MPI_Recv com MPI_ANY_SOURCE)
+ *    e o coloca na fila de recepção.                     -> PRODUTORA da fila de recepção
+ *  - Thread Central: executa o fluxo de operações (EVENT, SEND, RECEIVE) do diagrama.
+ *      SEND    : coloca o relógio na fila de envio (não chama MPI_Send).
+ *      RECEIVE : retira QUALQUER relógio da fila de recepção (não é fixo; não chama MPI_Recv).
+ *                                                         -> CONSUMIDORA da fila de recepção
+ *                                                         -> PRODUTORA da fila de envio
+ *  - Thread Emissora: retira cada relógio da fila de envio e o envia via MPI_Send ao destinatário.
+ *                                                         -> CONSUMIDORA da fila de envio
+ *
+ * Cada fila é controlada de forma independente: 1 mutex + 2 variáveis de condição
+ * (fila cheia e fila vazia), como na Etapa 2.
+ *
  * Compilação: mpicc -g -Wall -o prod_cons_mpi prod_cons_mpi.c -lpthread
  * Execução:   mpiexec -n 3 --oversubscribe ./prod_cons_mpi
+ *
+ * Sem pausas entre as operações (deixa mais visível o RECEIVE não fixo):
+ *   mpicc -g -Wall -DATRASO_S=0 -o prod_cons_mpi prod_cons_mpi.c -lpthread
  */
 
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 #include <unistd.h>
-#include <string.h>
 
-#define BUFFER_SIZE 5
-#define NUM_PRODUTORES 1
-#define NUM_CONSUMIDORES 1
+#define NP          3   /* número de processos */
+#define TAM_FILA    5   /* capacidade de cada fila (produtor/consumidor) */
+#define TAG_RELOGIO 0   /* tag das mensagens com relógio */
+#define TAG_FIM     1   /* tag usada só para encerrar a thread receptora */
+#ifndef ATRASO_S
+#define ATRASO_S    1   /* pausa entre as operações da thread central (segundos); -DATRASO_S=0 remove */
+#endif
 
-// 1 = Fila Cheia (Produtores rápidos) | 2 = Fila Vazia (Consumidores rápidos)
-#define CENARIO 1
+/* ------------------------------------------------------------------ */
+/* Relógio vetorial                                                    */
+/* ------------------------------------------------------------------ */
 
-/* Estrutura do relógio vetorial */
-typedef struct Clock {
-    int p[3];
-    int prod_id;    
-    char acao[50];  
+typedef struct {
+    int p[NP];      /* relógio vetorial */
+    int origem;     /* quem enviou (preenchido pela thread receptora) */
+    int destino;    /* para quem enviar (usado na fila de envio; -1 = encerrar) */
 } Clock;
 
-/* --- FILA COMPARTILHADA (PRODUTOR/CONSUMIDOR) --- */
-Clock queue[BUFFER_SIZE];
-int count = 0;
-pthread_mutex_t mutex_fila;
-pthread_cond_t condFull;
-pthread_cond_t condEmpty;
+static int my_rank, comm_sz;
+static int relogio[NP];  /* relógio do processo: só a thread central lê/escreve */
 
-/* --- RELÓGIO VETORIAL DO PROCESSO MPI --- */
-Clock relogio_processo = {{0, 0, 0}, -1, "Init"};
-pthread_mutex_t mutex_relogio;
+/* ------------------------------------------------------------------ */
+/* Fila Produtor/Consumidor (buffer circular)                          */
+/* ------------------------------------------------------------------ */
 
-int my_rank;
-int comm_sz;
+typedef struct {
+    const char *nome;
+    Clock buf[TAM_FILA];
+    int ini, fim, count;
+    pthread_mutex_t mutex;
+    pthread_cond_t condFull;    /* produtor espera aqui quando a fila está cheia */
+    pthread_cond_t condEmpty;   /* consumidor espera aqui quando a fila está vazia */
+} Fila;
 
-/* --- DELAYS DOS CENÁRIOS --- */
-void delay_prod() { if (CENARIO == 1) sleep(1); else sleep(2); }
-void delay_cons() { if (CENARIO == 1) sleep(2); else sleep(1); }
+static Fila fila_recepcao;  /* Thread Receptora -> Thread Central  */
+static Fila fila_envio;     /* Thread Central   -> Thread Emissora */
 
-/* --- FUNÇÕES DA FILA --- */
-Clock getClock(int id) {
-    pthread_mutex_lock(&mutex_fila);
-    while (count == 0) {
-        printf(">>> [P%d] Fila VAZIA! Consumidor bloqueado.\n", my_rank);
-        pthread_cond_wait(&condEmpty, &mutex_fila);
+static void fila_init(Fila *f, const char *nome) {
+    f->nome = nome;
+    f->ini = f->fim = f->count = 0;
+    pthread_mutex_init(&f->mutex, NULL);
+    pthread_cond_init(&f->condFull, NULL);
+    pthread_cond_init(&f->condEmpty, NULL);
+}
+
+static void fila_destroy(Fila *f) {
+    pthread_mutex_destroy(&f->mutex);
+    pthread_cond_destroy(&f->condFull);
+    pthread_cond_destroy(&f->condEmpty);
+}
+
+/* Produtor: coloca um relógio na fila (bloqueia se estiver cheia) */
+static void submitClock(Fila *f, Clock c) {
+    pthread_mutex_lock(&f->mutex);
+    while (f->count == TAM_FILA) {
+        printf("[P%d] >>> %s CHEIA! Produtor bloqueado.\n", my_rank, f->nome);
+        fflush(stdout);
+        pthread_cond_wait(&f->condFull, &f->mutex);
     }
-    Clock clock = queue[0];
-    for (int i = 0; i < count - 1; i++) queue[i] = queue[i+1];
-    count--;
-    pthread_mutex_unlock(&mutex_fila);
-    pthread_cond_signal(&condFull);
-    return clock;
+    f->buf[f->fim] = c;
+    f->fim = (f->fim + 1) % TAM_FILA;
+    f->count++;
+    pthread_cond_signal(&f->condEmpty);
+    pthread_mutex_unlock(&f->mutex);
 }
 
-void submitClock(Clock clock, int id) {
-    pthread_mutex_lock(&mutex_fila);
-    while (count == BUFFER_SIZE) {
-        printf(">>> [P%d] Fila CHEIA! Produtor bloqueado.\n", my_rank);
-        pthread_cond_wait(&condFull, &mutex_fila);
+/* Consumidor: retira um relógio da fila (bloqueia se estiver vazia) */
+static Clock getClock(Fila *f) {
+    pthread_mutex_lock(&f->mutex);
+    while (f->count == 0) {
+        printf("[P%d] >>> %s VAZIA! Consumidor bloqueado.\n", my_rank, f->nome);
+        fflush(stdout);
+        pthread_cond_wait(&f->condEmpty, &f->mutex);
     }
-    queue[count] = clock;
-    count++;
-    pthread_mutex_unlock(&mutex_fila);
-    pthread_cond_signal(&condEmpty);
+    Clock c = f->buf[f->ini];
+    f->ini = (f->ini + 1) % TAM_FILA;
+    f->count--;
+    pthread_cond_signal(&f->condFull);
+    pthread_mutex_unlock(&f->mutex);
+    return c;
 }
 
-/* --- FUNÇÕES DO RELÓGIO VETORIAL --- */
+/* ------------------------------------------------------------------ */
+/* Operações do relógio vetorial (executadas pela Thread Central)      */
+/* ------------------------------------------------------------------ */
 
-void Event(int id_thread, const char* label) {
-    pthread_mutex_lock(&mutex_relogio);
-    relogio_processo.p[my_rank]++; 
-    relogio_processo.prod_id = id_thread;
-    sprintf(relogio_processo.acao, "Evento %s", label);
-    
-    Clock copia = relogio_processo; 
-    pthread_mutex_unlock(&mutex_relogio);
-    submitClock(copia, id_thread);
+static void imprime(const char *acao) {
+    printf("[P%d][CENTRAL ] %-22s -> (%d, %d, %d)\n",
+           my_rank, acao, relogio[0], relogio[1], relogio[2]);
+    fflush(stdout);
 }
 
-void Send(int dest, int id_thread, const char* label) {
-    pthread_mutex_lock(&mutex_relogio);
-    relogio_processo.p[my_rank]++;
-    relogio_processo.prod_id = id_thread;
-    sprintf(relogio_processo.acao, "Send %s -> P%d", label, dest);
-    
-    int buffer_envio[3] = {relogio_processo.p[0], relogio_processo.p[1], relogio_processo.p[2]};
-    Clock copia = relogio_processo;
-    pthread_mutex_unlock(&mutex_relogio);
-    
-    MPI_Send(buffer_envio, 3, MPI_INT, dest, 0, MPI_COMM_WORLD);
-    submitClock(copia, id_thread);
+static void Event(void) {
+    relogio[my_rank]++;
+    imprime("EVENT");
 }
 
-void Receive(int src, int id_thread, const char* label) {
-    int recebe[3];
-    MPI_Recv(recebe, 3, MPI_INT, src, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-    
-    pthread_mutex_lock(&mutex_relogio);
-    relogio_processo.p[my_rank]++;
-    for (int i = 0; i < 3; i++) {
-        if (relogio_processo.p[i] < recebe[i]) relogio_processo.p[i] = recebe[i];
-    }
-    relogio_processo.prod_id = id_thread;
-    sprintf(relogio_processo.acao, "Recv %s <- P%d", label, src);
-    
-    Clock copia = relogio_processo;
-    pthread_mutex_unlock(&mutex_relogio);
-    submitClock(copia, id_thread);
+static void Send(int destino) {
+    relogio[my_rank]++;
+    Clock c;
+    memcpy(c.p, relogio, sizeof relogio);
+    c.origem = my_rank;
+    c.destino = destino;
+    submitClock(&fila_envio, c);          /* a Thread Emissora faz o MPI_Send */
+
+    char acao[32];
+    snprintf(acao, sizeof acao, "SEND -> P%d", destino);
+    imprime(acao);
 }
 
-/* --- THREADS PRODUTORAS E CONSUMIDORAS --- */
+static void Receive(void) {
+    Clock c = getClock(&fila_recepcao);   /* qualquer relógio da fila: RECEIVE não é fixo */
+    relogio[my_rank]++;
+    for (int i = 0; i < NP; i++)
+        if (c.p[i] > relogio[i]) relogio[i] = c.p[i];
 
-void* producerThread(void* arg) {
-    int id = *(int*)arg;
+    char acao[32];
+    snprintf(acao, sizeof acao, "RECEIVE <- P%d (%d,%d,%d)", c.origem, c.p[0], c.p[1], c.p[2]);
+    imprime(acao);
+}
 
-    // Executa a linha do tempo exata da imagem APENAS UMA VEZ
+/* ------------------------------------------------------------------ */
+/* Threads                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Thread Central: fluxo de operações do diagrama */
+static void *threadCentral(void *arg) {
+    (void)arg;
     if (my_rank == 0) {
-        Event(id, "a");         delay_prod();
-        Send(1, id, "b");       delay_prod();
-        Receive(1, id, "c");    delay_prod();
-        Send(2, id, "d");       delay_prod();
-        Receive(2, id, "e");    delay_prod();
-        Send(1, id, "f");       delay_prod();
-        Event(id, "g");         delay_prod();
-    } 
-    else if (my_rank == 1) {
-        Send(0, id, "h");       delay_prod();
-        Receive(0, id, "i");    delay_prod();
-        Receive(0, id, "j");    delay_prod();
-    } 
-    else if (my_rank == 2) {
-        Event(id, "k");         delay_prod();
-        Send(0, id, "l");       delay_prod();
-        Receive(0, id, "m");    delay_prod();
+        Event();      sleep(ATRASO_S);
+        Send(1);      sleep(ATRASO_S);
+        Receive();    sleep(ATRASO_S);
+        Send(2);      sleep(ATRASO_S);
+        Receive();    sleep(ATRASO_S);
+        Send(1);      sleep(ATRASO_S);
+        Event();
+    } else if (my_rank == 1) {
+        Send(0);      sleep(ATRASO_S);
+        Receive();    sleep(ATRASO_S);
+        Receive();
+    } else if (my_rank == 2) {
+        Event();      sleep(ATRASO_S);
+        Send(0);      sleep(ATRASO_S);
+        Receive();
     }
-    
-    return NULL; // Fim da produção
+    return NULL;
 }
 
-void* consumerThread(void* arg) {
-    // Define exatamente quantos eventos este processo vai gerar e consumir
-    int total_eventos = 0;
-    if (my_rank == 0) total_eventos = 7;
-    if (my_rank == 1) total_eventos = 3;
-    if (my_rank == 2) total_eventos = 3;
+/* Thread Receptora: MPI -> fila de recepção */
+static void *threadReceptora(void *arg) {
+    (void)arg;
+    while (1) {
+        int buf[NP];
+        MPI_Status st;
+        MPI_Recv(buf, NP, MPI_INT, MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &st);
+        if (st.MPI_TAG == TAG_FIM) break;
 
-    // Consome exatamente o número de vezes estipulado e para
-    for (int i = 0; i < total_eventos; i++) {
-        Clock clock = getClock(0);
-
-        if (my_rank == 0) {
-            printf("[P0] | %-16s -> (%d, %d, %d)\n", clock.acao, clock.p[0], clock.p[1], clock.p[2]);
-        } else if (my_rank == 1) {
-            printf("\t\t\t\t[P1] | %-16s -> (%d, %d, %d)\n", clock.acao, clock.p[0], clock.p[1], clock.p[2]);
-        } else {
-            printf("\t\t\t\t\t\t\t\t[P2] | %-16s -> (%d, %d, %d)\n", clock.acao, clock.p[0], clock.p[1], clock.p[2]);
-        }
-        fflush(stdout); 
-        delay_cons();
+        Clock c;
+        memcpy(c.p, buf, sizeof buf);
+        c.origem = st.MPI_SOURCE;
+        c.destino = my_rank;
+        printf("[P%d][RECEPTOR] recebeu de P%d (%d, %d, %d) -> fila de recepcao\n",
+               my_rank, c.origem, c.p[0], c.p[1], c.p[2]);
+        fflush(stdout);
+        submitClock(&fila_recepcao, c);
     }
-    
-    return NULL; // Fim do consumo
+    return NULL;
 }
 
-int main(int argc, char* argv[]) {
+/* Thread Emissora: fila de envio -> MPI */
+static void *threadEmissora(void *arg) {
+    (void)arg;
+    while (1) {
+        Clock c = getClock(&fila_envio);
+        if (c.destino < 0) break;          /* sentinela de encerramento */
+        MPI_Send(c.p, NP, MPI_INT, c.destino, TAG_RELOGIO, MPI_COMM_WORLD);
+        printf("[P%d][EMISSOR ] enviou para P%d (%d, %d, %d)\n",
+               my_rank, c.destino, c.p[0], c.p[1], c.p[2]);
+        fflush(stdout);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+
+int main(int argc, char *argv[]) {
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
     MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &comm_sz);
 
-    pthread_mutex_init(&mutex_fila, NULL);
-    pthread_mutex_init(&mutex_relogio, NULL); 
-    pthread_cond_init(&condEmpty, NULL);
-    pthread_cond_init(&condFull, NULL);
-
-    pthread_t produtores[NUM_PRODUTORES];
-    pthread_t consumidores[NUM_CONSUMIDORES];
-    int ids[1] = {0};
-
-    if (my_rank == 0) {
-        printf("\n--- INICIANDO DIAGRAMA EXATO : CENÁRIO %d ---\n\n", CENARIO);
+    if (provided < MPI_THREAD_MULTIPLE) {
+        fprintf(stderr, "MPI sem suporte a MPI_THREAD_MULTIPLE\n");
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    sleep(1);
-
-    for (int i = 0; i < NUM_PRODUTORES; i++) {
-        pthread_create(&produtores[i], NULL, producerThread, &ids[i]);
-    }
-    for (int i = 0; i < NUM_CONSUMIDORES; i++) {
-        pthread_create(&consumidores[i], NULL, consumerThread, &ids[i]);
+    if (comm_sz != NP) {
+        if (my_rank == 0) fprintf(stderr, "Execute com 3 processos: mpiexec -n 3 ./prod_cons_mpi\n");
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
 
-    // Agora o programa principal ficará bloqueado aqui apenas até a 
-    // produção e consumo exatos terminarem, e depois seguirá para o fim.
-    for (int i = 0; i < NUM_PRODUTORES; i++) pthread_join(produtores[i], NULL);
-    for (int i = 0; i < NUM_CONSUMIDORES; i++) pthread_join(consumidores[i], NULL);
+    fila_init(&fila_recepcao, "Fila de recepcao");
+    fila_init(&fila_envio, "Fila de envio");
 
-    // Sincroniza todos os processos MPI para o terminal não ficar bagunçado antes de fechar
+    if (my_rank == 0) printf("\n--- ETAPA 3: RELOGIOS VETORIAIS + PRODUTOR/CONSUMIDOR ---\n\n");
     MPI_Barrier(MPI_COMM_WORLD);
 
-    if (my_rank == 0) {
-        printf("\n--- EXECUÇÃO FINALIZADA COM SUCESSO ---\n\n");
-    }
+    pthread_t t_receptora, t_central, t_emissora;
+    pthread_create(&t_receptora, NULL, threadReceptora, NULL);
+    pthread_create(&t_emissora, NULL, threadEmissora, NULL);
+    pthread_create(&t_central, NULL, threadCentral, NULL);
 
-    pthread_mutex_destroy(&mutex_fila);
-    pthread_mutex_destroy(&mutex_relogio);
-    pthread_cond_destroy(&condEmpty);
-    pthread_cond_destroy(&condFull);
-    
+    /* 1) Espera a thread central terminar o fluxo de operações */
+    pthread_join(t_central, NULL);
+
+    /* 2) Encerra a thread emissora depois que ela esvaziar a fila de envio */
+    Clock fim = {{0, 0, 0}, my_rank, -1};
+    submitClock(&fila_envio, fim);
+    pthread_join(t_emissora, NULL);
+
+    /* 3) Encerra a thread receptora: todo relógio destinado a este processo já foi
+          consumido pelos RECEIVEs, então basta acordá-la com uma auto-mensagem. */
+    int vazio[NP] = {0, 0, 0};
+    MPI_Send(vazio, NP, MPI_INT, my_rank, TAG_FIM, MPI_COMM_WORLD);
+    pthread_join(t_receptora, NULL);
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    printf("[P%d] Relogio final: (%d, %d, %d)\n", my_rank, relogio[0], relogio[1], relogio[2]);
+    fflush(stdout);
+
+    fila_destroy(&fila_recepcao);
+    fila_destroy(&fila_envio);
     MPI_Finalize();
     return 0;
 }

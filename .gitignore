@@ -1,0 +1,8 @@
+# Executáveis gerados pela compilação
+RelogiosVetoriais/main
+ProdutorConsumidor/prod_cons
+ProdutorConsumidor/main
+ProdutorConsumidor/prod_cons_mpi
+Snapshots Chandy Lamport/snapshot
+*.o
+*.out
